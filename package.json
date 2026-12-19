@@ -1,0 +1,1 @@
+{"name":"armario","private":true,"type":"module","scripts":{"test":"node --test test/*.test.js"},"devDependencies":{"fake-indexeddb":"^6.2.9"}}
