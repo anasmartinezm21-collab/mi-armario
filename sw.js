@@ -1,6 +1,6 @@
 // Service worker: guarda la app para que abra sin conexión.
 // Cambia VERSION al publicar una actualización para que el celular descargue los archivos nuevos.
-const VERSION = 'armario-v1';
+const VERSION = 'armario-v2';
 const ARCHIVOS = [
   './',
   "./estilos.css",
@@ -17,6 +17,7 @@ const ARCHIVOS = [
   "./src/logica/controles.js",
   "./src/logica/fechas.js",
   "./src/logica/generador.js",
+  "./src/logica/reglas.js",
   "./src/ui/app.js",
   "./src/ui/componentes.js",
   "./src/ui/contexto.js",
