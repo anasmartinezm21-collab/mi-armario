@@ -217,3 +217,140 @@ test('"otro" con variante registrada usa sus combinaciones aprobadas', () => {
   assert.equal(r.dias[0].inferiorId, 'falda');
   assert.equal(r.dias[0].superiorId, 'sup-1');
 });
+
+// ---------- Reglas de distribución de pantalones ----------
+import { gruposDeNombre, gruposDelDia, revisarSecuencia, advertenciasPropuesta, JEAN, NEGRO, BLANCO, VERDE } from '../src/logica/reglas.js';
+
+function secuencia(a, r) {
+  const op = new Map(a.opciones.map((o) => [o.id, o]));
+  const pr = new Map(a.prendas.map((x) => [x.id, x]));
+  return r.dias.map((d) => ({ fecha: d.fecha, grupos: d.opcionId ? gruposDelDia(op.get(d.opcionId), pr.get(d.inferiorId)) : 0, nombre: op.get(d.opcionId)?.nombre || '' }));
+}
+
+test('reglas: grupos deducidos del nombre, solo en prendas inferiores', () => {
+  assert.equal(gruposDeNombre('Jean mami'), JEAN);
+  assert.equal(gruposDeNombre('jean flare'), JEAN);
+  assert.equal(gruposDeNombre('Negro campana'), NEGRO);
+  assert.equal(gruposDeNombre('Blanco'), BLANCO);
+  assert.equal(gruposDeNombre('Verde cargo'), VERDE);
+  assert.equal(gruposDeNombre('Café'), 0);
+  const otro = { id: 'op-otro', nombre: 'otro', esOtro: true };
+  assert.equal(gruposDelDia(otro, { nombre: 'falda negra', parte: 'inferior' }), NEGRO);
+  assert.equal(gruposDelDia(otro, { nombre: 'blusa negra', parte: 'superior' }), 0);
+  assert.equal(gruposDelDia(otro, null), 0);
+});
+
+test('reglas: ciclos completos seguidos nunca rompen ninguna regla', () => {
+  const a = armario({ superiores: 40 });
+  const outfits = [];
+  let inicio = '2027-01-11';
+  for (let c = 0; c < 4; c++) {
+    const r = generarCiclo({ ...a, dias: diasDelCiclo(inicio), outfits, semestreId: SEM, cicloId: `c${c}`, config: { usarOtro: c % 2 === 0 }, reservas: [], ronda: RONDA, hoy: inicio });
+    assert.deepEqual(revisarSecuencia(secuencia(a, r)), [], `ciclo ${c}`);
+    assert.ok(!r.avisos.some((x) => /reglas obligatorias/.test(x)));
+    usar(outfits, r, `c${c}`);
+    inicio = sumarDias(inicio, 14);
+  }
+});
+
+test('reglas: con festivo, el viernes y el martes cuentan como días seguidos', () => {
+  const a = armario();
+  // 2027-01-18 (lunes) es festivo. Solo jeans, café y negro ancho: 5 pantalones para 4 días alrededor del festivo.
+  const quedan = ['op-0', 'op-1', 'op-5', 'op-4'];
+  const r = generarCiclo({ ...a, dias: ['2027-01-15', '2027-01-19', '2027-01-20', '2027-01-21'], outfits: [], semestreId: SEM, config: { usarOtro: false, excluidos: a.opciones.filter((o) => !quedan.includes(o.id)).map((o) => o.id) }, reservas: [], ronda: RONDA, hoy: '2027-01-10' });
+  assert.equal(r.dias.filter((d) => d.opcionId).length, 4);
+  assert.deepEqual(revisarSecuencia(secuencia(a, r)), []);
+});
+
+test('reglas: blanco y verde quedan en semanas distintas', () => {
+  const a = armario();
+  const r = generarCiclo({ ...a, dias: diasDelCiclo('2027-01-11'), outfits: [], semestreId: SEM, config: { usarOtro: true }, reservas: [], ronda: RONDA, hoy: '2027-01-10' });
+  const blanco = r.dias.find((d) => d.opcionId === 'op-3').fecha;
+  const verde = r.dias.find((d) => d.opcionId === 'op-9').fecha;
+  assert.notEqual(blanco < '2027-01-18', verde < '2027-01-18');
+});
+
+test('reglas: si las reservas rompen una regla, se informa cuál y en qué días', () => {
+  const a = armario();
+  const reservas = [
+    { fecha: '2027-01-12', opcionId: 'op-3', inferiorId: 'inf-3', superiorId: 'sup-1' },
+    { fecha: '2027-01-14', opcionId: 'op-9', inferiorId: 'inf-9', superiorId: 'sup-2' },
+  ];
+  const r = generarCiclo({ ...a, dias: diasDelCiclo('2027-01-11'), outfits: [], semestreId: SEM, config: { usarOtro: true }, reservas, ronda: RONDA, hoy: '2027-01-10' });
+  assert.ok(r.avisos.some((x) => /Regla 5/.test(x)));
+  assert.ok(r.dias.find((d) => d.fecha === '2027-01-12').advertencias.some((x) => /Regla 5/.test(x)));
+  // Fuera de lo reservado, el generador no rompe ninguna regla.
+  assert.ok(revisarSecuencia(secuencia(a, r)).every((i) => i.regla === 5));
+});
+
+test('reglas: si no hay distribución posible, dice qué regla lo impide y no la rompe', () => {
+  const a = armario();
+  const quedan = ['op-0', 'op-5', 'op-6', 'op-4']; // tres jeans y un negro para cuatro días seguidos
+  const r = generarCiclo({ ...a, dias: ['2027-01-11', '2027-01-12', '2027-01-13', '2027-01-14'], outfits: [], semestreId: SEM, config: { usarOtro: false, excluidos: a.opciones.filter((o) => !quedan.includes(o.id)).map((o) => o.id) }, reservas: [], ronda: RONDA, hoy: '2027-01-10' });
+  assert.ok(r.avisos.some((x) => /reglas obligatorias.*Regla 1/.test(x)));
+  assert.deepEqual(revisarSecuencia(secuencia(a, r)), []);
+  const vacio = r.dias.find((d) => !d.opcionId);
+  assert.ok(vacio && /regla 1/.test(vacio.problema));
+});
+
+test('reglas: ciclos consecutivos respetan el último día del ciclo anterior', () => {
+  const a = armario();
+  const quedan = ['op-4', 'op-1']; // negro ancho y café
+  const excluidos = a.opciones.filter((o) => !quedan.includes(o.id)).map((o) => o.id);
+  // Café se usó el lunes pasado; negro ancho nunca: sin la regla, se elegiría negro ancho.
+  const outfits = [
+    { id: 'x1', semestreId: SEM, cicloId: 'c1', fecha: '2027-01-18', opcionId: 'op-1', inferiorId: 'inf-1', superiorId: 'sup-0', estado: 'utilizado', usadoEn: '2027-01-18T12:00:00Z' },
+    { id: 'x2', semestreId: SEM, cicloId: 'c1', fecha: '2027-01-22', opcionId: 'op-7', inferiorId: 'inf-7', superiorId: 'sup-1', estado: 'planificado' },
+  ];
+  const ciclos = [{ id: 'c1', semestreId: SEM, inicio: '2027-01-11' }];
+  const base = { ...a, dias: ['2027-01-25'], outfits, semestreId: SEM, config: { usarOtro: false, excluidos }, reservas: [], ronda: RONDA, hoy: '2027-01-24', ciclos };
+  const seguido = generarCiclo({ ...base, inicio: '2027-01-25' });
+  assert.equal(seguido.dias[0].opcionId, 'op-1');
+  assert.equal(seguido.anterior.fecha, '2027-01-22');
+  // Un ciclo que no empieza justo después no hereda la restricción.
+  const separado = generarCiclo({ ...base, dias: ['2027-02-01'], inicio: '2027-02-01' });
+  assert.equal(separado.dias[0].opcionId, 'op-4');
+  assert.equal(separado.anterior, null);
+});
+
+test('reglas: las variantes de "otro" cumplen las reglas según su nombre', () => {
+  const a = armario();
+  a.prendas.push({ id: 'falda-n', nombre: 'falda negra', parte: 'inferior', activa: true, varianteOtro: true });
+  a.prendas.push({ id: 'falda-c', nombre: 'falda café', parte: 'inferior', activa: true, varianteOtro: true });
+  a.combinaciones.push({ id: 'cf1', inferiorId: 'falda-n', superiorId: 'sup-0', estado: 'aprobada' });
+  a.combinaciones.push({ id: 'cf2', inferiorId: 'falda-c', superiorId: 'sup-19', estado: 'aprobada' });
+  const excluidos = a.opciones.filter((o) => !['op-4', 'op-otro'].includes(o.id)).map((o) => o.id);
+  const r = generarCiclo({ ...a, dias: ['2027-01-11', '2027-01-12'], outfits: [], semestreId: SEM, config: { usarOtro: true, excluidos }, reservas: [], ronda: RONDA, hoy: '2027-01-10' });
+  const otroDia = r.dias.find((d) => d.opcionId === 'op-otro');
+  assert.equal(otroDia.inferiorId, 'falda-c');
+  // Sin la falda café, la negra rompería la regla 2: se explica en lugar de proponerla.
+  a.prendas.find((x) => x.id === 'falda-c').activa = false;
+  const r2 = generarCiclo({ ...a, dias: ['2027-01-11', '2027-01-12'], outfits: [], semestreId: SEM, config: { usarOtro: true, excluidos }, reservas: [], ronda: RONDA, hoy: '2027-01-10' });
+  const d2 = r2.dias.find((d) => d.opcionId === 'op-otro');
+  assert.equal(d2.superiorId, null);
+  assert.ok(/Regla 2/.test(d2.problema));
+});
+
+test('reglas: un cambio a mano que rompe una regla genera advertencia, sin bloquear', () => {
+  const a = armario();
+  const op = new Map(a.opciones.map((o) => [o.id, o]));
+  const pr = new Map(a.prendas.map((x) => [x.id, x]));
+  const dias = [
+    { fecha: '2027-01-11', opcionId: 'op-0', inferiorId: 'inf-0' },
+    { fecha: '2027-01-12', opcionId: 'op-5', inferiorId: 'inf-5' },
+    { fecha: '2027-01-13', opcionId: 'op-1', inferiorId: 'inf-1' },
+  ];
+  const adv = advertenciasPropuesta(dias, op, pr);
+  assert.ok(adv.get('2027-01-11').some((x) => /Regla 1/.test(x)));
+  assert.ok(adv.get('2027-01-12').some((x) => /Regla 1/.test(x)));
+  assert.equal(adv.get('2027-01-13'), undefined);
+});
+
+test('reglas: al permitir repetir, el reparto elige qué repetir sin romper reglas', () => {
+  const a = armario({ superiores: 40 });
+  const quedan = ['op-0', 'op-5', 'op-6', 'op-1']; // tres jeans y café para ocho días
+  const r = generarCiclo({ ...a, dias: diasDelCiclo('2027-01-11').slice(0, 8), outfits: [], semestreId: SEM, config: { usarOtro: false, permitirRepetir: true, excluidos: a.opciones.filter((o) => !quedan.includes(o.id)).map((o) => o.id) }, reservas: [], ronda: RONDA, hoy: '2027-01-10' });
+  assert.equal(r.dias.filter((d) => d.opcionId).length, 8);
+  assert.deepEqual(revisarSecuencia(secuencia(a, r)), []);
+  assert.ok(r.avisos.some((x) => /se repiten/.test(x)));
+});
