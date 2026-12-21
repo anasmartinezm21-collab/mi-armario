@@ -1,6 +1,7 @@
 import { abrir, leerTodo, ErrorArmario } from '../datos/db.js';
 import * as R from '../datos/repositorio.js';
 import { generarCiclo } from '../logica/generador.js';
+import { advertenciasPropuesta } from '../logica/reglas.js';
 import { clave } from '../logica/controles.js';
 import { hoyLocal, diasDelCiclo, sumarDias, diaSemana, fechaLarga, fechaCorta } from '../logica/fechas.js';
 import { crearContexto } from './contexto.js';
@@ -314,12 +315,14 @@ const cambios = {
     d.superiorId = null;
     d.problema = null;
     d.motivo = 'Cambiado por ti.';
+    revisarReglasPropuesta();
     render();
   },
   propVariante: (el) => {
     const d = S.ui.plan.propuesta.dias[Number(el.dataset.i)];
     d.inferiorId = el.value || null;
     d.superiorId = null;
+    revisarReglasPropuesta();
     render();
   },
   propSuperior: (el) => {
@@ -542,11 +545,20 @@ function generar() {
     reservas: b.reservas,
     ronda: ctx.ronda,
     hoy: ctx.hoy,
+    inicio: b.inicio,
+    ciclos: ctx.ciclos,
   });
   S.ui.plan.propuesta = r;
   S.ui.plan.modo = 'propuesta';
   render();
   window.scrollTo(0, 0);
+}
+
+// Reglas de distribución: al cambiar un pantalón a mano se avisa qué regla se rompe, sin bloquear.
+function revisarReglasPropuesta() {
+  const p = S.ui.plan.propuesta;
+  const adv = advertenciasPropuesta(p.dias, S.ctx.opcion, S.ctx.prenda, p.anterior || null);
+  for (const d of p.dias) d.advertencias = adv.get(d.fecha) || [];
 }
 
 function hojaReserva() {
