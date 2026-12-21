@@ -2,6 +2,91 @@
 // nunca inventa una combinación ni repite una combinación usada en el semestre.
 import { diaSemana, diferenciaDias, NOMBRES_DIA } from './fechas.js';
 import { clave, combinacionesOcupadas, historialDia, estadoRonda, ultimoUsoSuperiores } from './controles.js';
+import {
+  BLANCO, VERDE, REGLAS, TODAS, gruposDelDia, mascaras, reglasSeguidas, rompeSemana, semanaDe, revisarSecuencia, outfitAnterior,
+} from './reglas.js';
+
+const NULO = 1e10; // costo de dejar un día sin pantalón
+const PENAL_OTRO = 1e7; // si sobran pantalones, "otro" queda fuera primero
+const PENAL_REPETIR = 1e6; // cada repetición autorizada de un pantalón
+const MAX_FILAS = 16;
+
+/**
+ * Reparte pantalones entre los días respetando las reglas de distribución.
+ * Búsqueda exacta con memoria: entre los repartos válidos elige el de menor costo
+ * (menos días vacíos y, después, más tiempo sin usarse cada pantalón ese día).
+ * @param {object} q
+ * @param {string[]} q.fechas      todos los días de asistencia en orden
+ * @param {Map<string, number>} q.fijos   fecha → grupos de los días reservados
+ * @param {{grupos:number, id:string}[]} q.filas  pantalones disponibles (pueden repetirse si se autorizó)
+ * @param {(fila:number, fecha:string) => number} q.costo
+ * @param {number} q.gruposAnterior  grupos del último día del ciclo anterior consecutivo
+ * @param {number[]} q.reglas
+ * @param {boolean} [q.repetir]  permite volver a usar un pantalón, con costo extra
+ */
+export function repartir({ fechas, fijos, filas, costo, gruposAnterior = 0, reglas = TODAS, repetir = false }) {
+  const n = fechas.length;
+  const m = filas.length;
+  const { seguidos } = mascaras(reglas);
+  const nuevaSemana = fechas.map((f, i) => i === 0 || semanaDe(f) !== semanaDe(fechas[i - 1]));
+  const fijoSemana = new Map();
+  for (const f of fechas) if (fijos.has(f)) fijoSemana.set(semanaDe(f), (fijoSemana.get(semanaDe(f)) || 0) | fijos.get(f));
+  const c = filas.map((_, j) => fechas.map((f) => (fijos.has(f) ? 0 : costo(j, f))));
+  const memo = new Map();
+
+  const rec = (i, mask, prev, sem) => {
+    if (i === n) return 0;
+    if (nuevaSemana[i] && i > 0) sem = 0;
+    const k = ((i * 2 ** m + mask) * 16 + prev) * 16 + sem;
+    if (memo.has(k)) return memo.get(k).v;
+    const f = fechas[i];
+    let mejor;
+    if (fijos.has(f)) {
+      const g = fijos.get(f);
+      mejor = { v: rec(i + 1, mask, g, sem | (g & (BLANCO | VERDE))), j: 'fijo' };
+    } else {
+      mejor = { v: NULO + rec(i + 1, mask, 0, sem), j: -1 };
+      const siguiente = i + 1 < n && fijos.has(fechas[i + 1]) ? fijos.get(fechas[i + 1]) : 0;
+      const enSemana = sem | (fijoSemana.get(semanaDe(f)) || 0);
+      for (let j = 0; j < m; j++) {
+        const yaUsado = Boolean(mask & (1 << j));
+        if (yaUsado && !repetir) continue;
+        const g = filas[j].grupos;
+        if (g & prev & seguidos || g & siguiente & seguidos) continue;
+        if (rompeSemana(g, enSemana, reglas)) continue;
+        const v = c[j][i] + (yaUsado ? PENAL_REPETIR : 0) + rec(i + 1, mask | (1 << j), g, sem | (g & (BLANCO | VERDE)));
+        if (v < mejor.v) mejor = { v, j };
+      }
+    }
+    memo.set(k, mejor);
+    return mejor.v;
+  };
+
+  const total = rec(0, 0, gruposAnterior, 0);
+  // Reconstrucción.
+  const eleccion = new Map();
+  let mask = 0;
+  let prev = gruposAnterior;
+  let sem = 0;
+  for (let i = 0; i < n; i++) {
+    if (nuevaSemana[i] && i > 0) sem = 0;
+    const { j } = memo.get(((i * 2 ** m + mask) * 16 + prev) * 16 + sem);
+    const f = fechas[i];
+    if (j === 'fijo') {
+      prev = fijos.get(f);
+    } else if (j === -1) {
+      eleccion.set(f, -1);
+      prev = 0;
+    } else {
+      eleccion.set(f, j);
+      mask |= 1 << j;
+      prev = filas[j].grupos;
+    }
+    sem |= prev & (BLANCO | VERDE);
+  }
+  const nulos = [...eleccion.values()].filter((j) => j === -1).length;
+  return { eleccion, nulos, total };
+}
 
 // Asignación óptima (método húngaro). costo: n filas × m columnas, n <= m. Devuelve columna por fila.
 export function asignar(costo) {
@@ -112,7 +197,7 @@ export function generarCiclo(p) {
 
   // 2. Pantalones disponibles para el ciclo.
   const libres = dias.filter((f) => resultado.get(f) === null);
-  let pool = opciones
+  const poolCompleto = opciones
     .filter((op) => op.activa && !config.excluidos.includes(op.id))
     .filter((op) => (op.esOtro ? config.usarOtro : true))
     .filter((op) => config.permitirRepetir || !opcionesReservadas.has(op.id));
@@ -130,34 +215,92 @@ export function generarCiclo(p) {
   };
   const reciente = (op) => Math.max(...libres.map((f) => puntaje(op, f)), 0);
 
+  // Grupos (jean, negro, blanco, verde) de cada día ya decidido.
+  const gruposDe = (opcionId, inferiorId) => gruposDelDia(opPorId.get(opcionId), inferiorId ? porId.get(inferiorId) : null);
+  const nombreDe = (opcionId, inferiorId) => {
+    const op = opPorId.get(opcionId);
+    return op?.esOtro && inferiorId && porId.get(inferiorId) ? porId.get(inferiorId).nombre : op?.nombre || '';
+  };
+  const orden = [...dias].sort();
+  const fijos = new Map();
+  for (const f of dias) {
+    const r = resultado.get(f);
+    if (r) fijos.set(f, gruposDe(r.opcionId, r.inferiorId));
+  }
+  // Último día del ciclo anterior, si este ciclo empieza justo después.
+  const ant = outfitAnterior({ inicio: p.inicio || orden[0], ciclos: p.ciclos || [], outfits, semestreId, cicloId });
+  const anterior = ant ? { fecha: ant.fecha, grupos: gruposDe(ant.opcionId, ant.inferiorId), nombre: nombreDe(ant.opcionId, ant.inferiorId) } : null;
+
   // Si sobran pantalones, quedan fuera primero "otro" y luego los usados más recientemente.
+  let pool = poolCompleto;
   if (pool.length > libres.length) {
-    pool.sort((a, b) => {
+    pool = [...pool].sort((a, b) => {
       if (a.esOtro !== b.esOtro) return a.esOtro ? 1 : -1;
       return reciente(b) - reciente(a) || a.orden - b.orden;
+    }).slice(0, libres.length);
+  }
+
+  // Si faltan pantalones y se permite repetir, un pantalón ya usado se puede volver a elegir
+  // con un costo extra: se repite lo mínimo y el reparto decide cuál repetir.
+  const buscar = (lista, reglas, penalizarOtro) => {
+    const filas = lista.slice(0, MAX_FILAS);
+    const repetir = config.permitirRepetir && filas.length > 0 && filas.length < libres.length;
+    const r = repartir({
+      fechas: orden,
+      fijos,
+      filas: filas.map((op) => ({ id: op.id, grupos: gruposDe(op.id, op.prendaId) })),
+      costo: (j, f) => -Math.min(puntaje(filas[j], f), NUNCA) + (penalizarOtro && filas[j].esOtro ? PENAL_OTRO : 0),
+      gruposAnterior: anterior ? anterior.grupos : 0,
+      reglas,
+      repetir,
     });
-    const fuera = pool.slice(libres.length);
-    pool = pool.slice(0, libres.length);
-    avisos.push(`Hay ${libres.length} días libres, así que quedan fuera de este ciclo: ${fuera.map((o) => o.nombre).join(', ')}.`);
-  }
+    return { ...r, filas, lista, forzados: repetir ? 0 : Math.max(0, libres.length - filas.length) };
+  };
 
-  // Si faltan pantalones y se permite repetir, se añaden repeticiones de los mejor puntuados.
-  let filas = [...pool];
-  if (filas.length < libres.length && config.permitirRepetir && pool.length) {
-    const extra = [...pool].sort((a, b) => reciente(b) - reciente(a));
-    let i = 0;
-    while (filas.length < libres.length) filas.push(extra[i++ % extra.length]);
-    avisos.push('Algunos pantalones se repiten en el ciclo porque lo autorizaste.');
+  // 3. Reparto de pantalones entre días, respetando las reglas de distribución.
+  let rep = buscar(pool, TODAS, false);
+  if (rep.nulos > rep.forzados && pool !== poolCompleto) {
+    // Con el recorte habitual no alcanza: se prueba con todos los pantalones disponibles.
+    const otra = buscar(poolCompleto, TODAS, true);
+    if (otra.nulos < rep.nulos) rep = otra;
   }
-
-  // 3. Reparto óptimo de pantalones entre días.
-  const costo = filas.map((op) => libres.map((f) => -Math.min(puntaje(op, f), NUNCA)));
-  const asignacion = asignar(costo);
   const diaDe = new Map();
-  filas.forEach((op, i) => {
-    const fecha = libres[asignacion[i]];
-    diaDe.set(fecha, op);
-  });
+  for (const [f, j] of rep.eleccion) if (j >= 0) diaDe.set(f, rep.filas[j]);
+  const usadosIds = new Set([...diaDe.values()].map((o) => o.id));
+
+  if (poolCompleto.length > libres.length) {
+    const fuera = poolCompleto.filter((o) => !usadosIds.has(o.id));
+    if (fuera.length) avisos.push(`Hay ${libres.length} días libres, así que quedan fuera de este ciclo: ${fuera.map((o) => o.nombre).join(', ')}.`);
+  }
+  if (diaDe.size > usadosIds.size) avisos.push('Algunos pantalones se repiten en el ciclo porque lo autorizaste.');
+
+  // Si las reglas dejan días vacíos, se averigua cuál regla lo impide.
+  const bloqueadosPorRegla = rep.nulos > rep.forzados;
+  if (bloqueadosPorRegla) {
+    const culpables = TODAS.filter((r) => buscar(rep.lista, TODAS.filter((x) => x !== r), false).nulos < rep.nulos);
+    const texto = culpables.length
+      ? culpables.map((r) => REGLAS[r]).join('; ')
+      : `la combinación de varias reglas (${TODAS.map((r) => REGLAS[r].split(':')[0]).join(', ')})`;
+    avisos.push(`No hay una distribución que cumpla todas las reglas obligatorias. Lo impide: ${texto}. Los días que no se pueden cubrir sin romperla quedan sin pantalón para que decidas tú.`);
+  }
+
+  // Grupos finales por día (los de "otro" se completan al elegir su variante).
+  const gruposFinal = new Map(fijos);
+  for (const [f, op] of diaDe) gruposFinal.set(f, gruposDe(op.id, op.prendaId));
+  const vecinos = (fecha) => {
+    const i = orden.indexOf(fecha);
+    const prev = i > 0 ? gruposFinal.get(orden[i - 1]) || 0 : anterior ? anterior.grupos : 0;
+    const sig = i + 1 < orden.length ? gruposFinal.get(orden[i + 1]) || 0 : 0;
+    let semana = 0;
+    for (const f of orden) if (f !== fecha && semanaDe(f) === semanaDe(fecha)) semana |= gruposFinal.get(f) || 0;
+    return { prev, sig, semana };
+  };
+  const reglasRotas = (g, fecha) => {
+    const v = vecinos(fecha);
+    const rotas = new Set([...reglasSeguidas(g, v.prev), ...reglasSeguidas(g, v.sig)]);
+    if (rompeSemana(g, v.semana)) rotas.add(5);
+    return [...rotas].sort();
+  };
 
   // 4. Prendas superiores.
   const estadoR = estadoRonda(outfits, ronda, prendas);
@@ -199,12 +342,22 @@ export function generarCiclo(p) {
     let opciones_ = [];
     for (const v of variantes) for (const c of candidatos(v)) opciones_.push(c);
     opciones_ = opciones_.filter((c) => !enCiclo.has(clave(c.inferiorId, c.superiorId)));
+    // Variantes de "otro" (falda, pantalón distinto): también cumplen las reglas según su nombre.
+    const rotasOtro = new Set();
+    if (op.esOtro) {
+      opciones_ = opciones_.filter((c) => {
+        const rotas = reglasRotas(gruposDe(op.id, c.inferiorId), fecha);
+        rotas.forEach((r) => rotasOtro.add(r));
+        return !rotas.length;
+      });
+    }
     const sinRepetirPrenda = opciones_.filter((c) => !superioresEnCiclo.has(c.superiorId));
     const lista = sinRepetirPrenda.length ? sinRepetirPrenda : opciones_;
     lista.sort((a, b) => valor(b.superiorId, fecha) - valor(a.superiorId, fecha) || (porId.get(a.superiorId).nombre < porId.get(b.superiorId).nombre ? -1 : 1));
     const elegida = lista[0];
 
     if (elegida) {
+      if (op.esOtro) gruposFinal.set(fecha, gruposDe(op.id, elegida.inferiorId));
       enCiclo.add(clave(elegida.inferiorId, elegida.superiorId));
       superioresEnCiclo.add(elegida.superiorId);
       const extra = [];
@@ -221,7 +374,9 @@ export function generarCiclo(p) {
     } else {
       const problema = op.esOtro && !variantes.length
         ? 'Para "otro" no hay variantes registradas, así que no hay combinaciones controladas. Elige tú la prenda al vestirte o registra una variante.'
-        : `No quedan combinaciones aprobadas y sin usar para ${op.nombre} este semestre.`;
+        : op.esOtro && rotasOtro.size
+          ? `Las variantes de "otro" con combinaciones disponibles romperían una regla este día (${[...rotasOtro].map((r) => REGLAS[r]).join('; ')}). Puedes usar "otro" sin especificar o elegir a mano.`
+          : `No quedan combinaciones aprobadas y sin usar para ${op.nombre} este semestre.`;
       resultado.set(fecha, {
         fecha,
         opcionId: op.id,
@@ -250,9 +405,36 @@ export function generarCiclo(p) {
         problema: 'No quedan pantalones sin repetir para este día.',
         soluciones: ['Incluir "otro" en el ciclo', 'Quitar una exclusión', 'Permitir repetir un pantalón', 'Elegir el outfit a mano'],
       });
+      if (bloqueadosPorRegla) {
+        const vistos = new Set();
+        const motivos = [];
+        for (const op of rep.filas) {
+          if (usadosIds.has(op.id) || vistos.has(op.id)) continue;
+          vistos.add(op.id);
+          const rotas = reglasRotas(gruposDe(op.id, op.prendaId), f);
+          motivos.push(rotas.length ? `${op.nombre} rompería la ${rotas.map((r) => REGLAS[r].split(':')[0].toLowerCase()).join(' y la ')}` : `${op.nombre} haría imposible cubrir otro día`);
+        }
+        const d = resultado.get(f);
+        d.problema = motivos.length
+          ? `Ningún pantalón libre cumple las reglas este día: ${motivos.join('; ')}.`
+          : 'Ningún pantalón libre cumple las reglas este día.';
+        d.soluciones = ['Incluir "otro" en el ciclo', 'Quitar una exclusión', 'Mover o quitar una reserva', 'Elegir el pantalón a mano (verás qué regla rompes)'];
+      }
     }
   }
 
   const propuesta = dias.map((f) => resultado.get(f));
-  return { dias: propuesta, avisos, completos: propuesta.filter((d) => d.superiorId).length };
+
+  // Revisión final: el generador nunca rompe una regla por su cuenta, pero una reserva o el ciclo
+  // anterior sí pueden hacerlo. Se informa en lugar de ignorarlo.
+  const infracciones = revisarSecuencia(
+    propuesta.map((d) => ({ fecha: d.fecha, grupos: d.opcionId ? gruposDe(d.opcionId, d.inferiorId) : 0, nombre: nombreDe(d.opcionId, d.inferiorId) })),
+    anterior
+  );
+  for (const inf of infracciones) {
+    avisos.push(`Tus reservas o el ciclo anterior no permiten cumplir esta regla. ${inf.texto}`);
+    for (const d of propuesta) if (inf.fechas.includes(d.fecha)) (d.advertencias ||= []).push(inf.texto);
+  }
+
+  return { dias: propuesta, avisos, completos: propuesta.filter((d) => d.superiorId).length, anterior };
 }
